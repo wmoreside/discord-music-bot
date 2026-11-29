@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from functools import partial
 
 import discord
@@ -26,9 +27,8 @@ YTDL_OPTIONS = {
     "extractor_retries": 0,
 }
 
-# Incremented whenever /play or /stop is called to invalidate the current session.
-# Tracks will only loop after stopping if the session has not changed.
-session = 0
+# A new playback ID invalidates callbacks and pending work from earlier commands.
+current_playback_id = 0
 
 
 class MusicBot(discord.Client):
@@ -75,29 +75,57 @@ class PlaybackError(Exception):
     """A playback failure with a message suitable for Discord."""
 
 
-async def play_looped(
+def start_voice_player(
     voice: discord.VoiceClient,
-    url: str,
-    my_session: int,
-    text_channel: discord.abc.Messageable | None = None,
-) -> bool:
-    def active():
-        return my_session == session and voice.is_connected()
+    stream_url: str,
+    on_finished: Callable[[StreamAudio, Exception | None], None],
+) -> None:
+    source = None
+    try:
+        source = StreamAudio(
+            stream_url,
+            before_options=FFMPEG_BEFORE,
+            options=FFMPEG_OPTIONS,
+        )
+        voice.play(source, after=partial(on_finished, source))
+    except Exception as exc:
+        if source is not None:
+            source.cleanup()
+        logger.exception("Could not start the voice player")
+        raise PlaybackError(
+            "The bot couldn't start its audio player. Check the bot logs.",
+        ) from exc
 
-    loop = asyncio.get_running_loop()
 
-    async def start(first_attempt: int) -> bool:
+class PlaybackSession:
+    def __init__(
+        self,
+        voice: discord.VoiceClient,
+        url: str,
+        playback_id: int,
+        text_channel: discord.abc.Messageable | None,
+    ):
+        self.voice = voice
+        self.url = url
+        self.playback_id = playback_id
+        self.text_channel = text_channel
+        self.loop = asyncio.get_running_loop()
+
+    def is_active(self) -> bool:
+        return self.playback_id == current_playback_id and self.voice.is_connected()
+
+    async def start(self, first_attempt: int = 0) -> bool:
         for attempt in range(first_attempt, len(RETRY_DELAYS)):
             delay = RETRY_DELAYS[attempt]
             if delay:
                 await asyncio.sleep(delay)
-            if not active():
+            if not self.is_active():
                 return False
             try:
-                stream_url = await asyncio.to_thread(get_stream_url, url)
+                stream_url = await asyncio.to_thread(get_stream_url, self.url)
             except Exception:
                 # Extractor regressions can also raise ordinary Python exceptions.
-                if not active():
+                if not self.is_active():
                     return False
                 logger.warning(
                     "yt-dlp %s lookup %d/%d failed",
@@ -107,9 +135,13 @@ async def play_looped(
                     exc_info=True,
                 )
                 continue
-            if not active():
+            if not self.is_active():
                 return False
-            start_audio(stream_url, attempt)
+            start_voice_player(
+                self.voice,
+                stream_url,
+                partial(self.on_playback_finished, attempt),
+            )
             return True
 
         raise PlaybackError(
@@ -117,58 +149,64 @@ async def play_looped(
             "Try another link or use /play again later.",
         )
 
-    async def refresh(first_attempt: int):
-        if not active():
+    def on_playback_finished(
+        self,
+        attempt: int,
+        source: StreamAudio,
+        error: Exception | None,
+    ) -> None:
+        if not self.is_active():
+            return
+        failed = error is not None or not source.produced_audio
+        if failed:
+            logger.warning(
+                "Audio stream %d/%d failed: %s",
+                attempt + 1,
+                len(RETRY_DELAYS),
+                error or "no audio frames",
+            )
+        # Discord calls this on the audio thread. Resume on the bot's event loop.
+        next_attempt = attempt + 1 if failed else 0
+        asyncio.run_coroutine_threadsafe(self.refresh(next_attempt), self.loop)
+
+    async def refresh(self, first_attempt: int) -> None:
+        if not self.is_active():
             return
         try:
-            await start(first_attempt)
+            await self.start(first_attempt)
         except PlaybackError as exc:
-            if active() and text_channel is not None:
+            if self.is_active() and self.text_channel is not None:
                 try:
-                    await text_channel.send(f"Playback stopped. {exc}")
+                    await self.text_channel.send(f"Playback stopped. {exc}")
                 except discord.HTTPException:
                     logger.exception("Could not send the playback failure message")
 
-    def start_audio(stream_url: str, attempt: int):
-        def restart(source: StreamAudio, error: Exception | None):
-            if not active():
-                return
-            failed = error is not None or not source.produced_audio
-            if failed:
-                logger.warning(
-                    "Audio stream %d/%d failed: %s",
-                    attempt + 1,
-                    len(RETRY_DELAYS),
-                    error or "no audio frames",
-                )
-            # Only a clean end after receiving audio resets the retry budget.
-            asyncio.run_coroutine_threadsafe(
-                refresh(attempt + 1 if failed else 0),
-                loop,
-            )
 
-        source = None
-        try:
-            source = StreamAudio(
-                stream_url,
-                before_options=FFMPEG_BEFORE,
-                options=FFMPEG_OPTIONS,
-            )
-            voice.play(source, after=partial(restart, source))
-        except Exception as exc:
-            if source is not None:
-                source.cleanup()
-            logger.exception("Could not start the voice player")
-            raise PlaybackError(
-                "The bot couldn't start its audio player. Check the bot logs.",
-            ) from exc
+async def play_looped(
+    voice: discord.VoiceClient,
+    url: str,
+    playback_id: int,
+    text_channel: discord.abc.Messageable | None = None,
+) -> bool:
+    session = PlaybackSession(voice, url, playback_id, text_channel)
+    return await session.start()
 
-    return await start(0)
+
+async def connect_or_move(
+    guild: discord.Guild,
+    channel: discord.VoiceChannel | discord.StageChannel,
+) -> discord.VoiceClient:
+    voice = guild.voice_client
+    if not isinstance(voice, discord.VoiceClient):
+        return await channel.connect()
+    if voice.channel != channel:
+        await voice.move_to(channel)
+    return voice
 
 
 @app_commands.describe(url="A YouTube link")
 async def play(interaction: discord.Interaction, url: str):
-    global session
+    global current_playback_id
 
     user = interaction.user
     if not isinstance(user, discord.Member):
@@ -187,22 +225,18 @@ async def play(interaction: discord.Interaction, url: str):
         return
 
     # Resolving the URL can take a few seconds, so acknowledge early.
-    session += 1
-    my_session = session
+    current_playback_id += 1
+    playback_id = current_playback_id
     await interaction.response.defer()
-    if my_session != session:
-        await interaction.followup.send("A newer playback command took over.")
+    if playback_id != current_playback_id:
+        await interaction.followup.send("A newer /play command took over.")
         return
 
-    voice = guild.voice_client
-    if not isinstance(voice, discord.VoiceClient):
-        voice = await channel.connect()
-    elif voice.channel != channel:
-        await voice.move_to(channel)
-
-    if my_session != session:
-        await interaction.followup.send("A newer playback command took over.")
+    voice = await connect_or_move(guild, channel)
+    if playback_id != current_playback_id:
+        await interaction.followup.send("A newer /play command took over.")
         return
+
     if voice.is_playing():
         voice.stop()
 
@@ -211,7 +245,7 @@ async def play(interaction: discord.Interaction, url: str):
         started = await play_looped(
             voice,
             url,
-            my_session,
+            playback_id,
             text_channel if isinstance(text_channel, discord.abc.Messageable) else None,
         )
     except PlaybackError as exc:
@@ -224,9 +258,9 @@ async def play(interaction: discord.Interaction, url: str):
 
 
 async def stop(interaction: discord.Interaction):
-    global session
+    global current_playback_id
 
-    session += 1
+    current_playback_id += 1
 
     guild = interaction.guild
     voice = None if guild is None else guild.voice_client

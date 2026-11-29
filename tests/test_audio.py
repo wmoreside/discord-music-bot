@@ -29,7 +29,7 @@ class AudioTests(unittest.TestCase):
                     url = f"http://127.0.0.1:{server.server_port}/{path.name}"
                     voice = Mock(spec=discord.VoiceClient)
                     voice.is_connected.return_value = True
-                    asyncio.run(bot.play_looped(voice, url, bot.session))
+                    asyncio.run(bot.play_looped(voice, url, bot.current_playback_id))
                     source = voice.play.call_args.args[0]
                     try:
                         self.assertFalse(source.produced_audio)

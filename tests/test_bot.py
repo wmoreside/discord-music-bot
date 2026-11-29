@@ -1,11 +1,16 @@
 import asyncio
 import unittest
+from functools import partial
 from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 import discord
 from yt_dlp.utils import DownloadError
 
 import bot
+
+
+def signal_replay(event, source, *, after):
+    event.set()
 
 
 class StreamResolutionTests(unittest.TestCase):
@@ -89,7 +94,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         restart_first = self.voice.play.call_args.kwargs["after"]
         self.voice.is_playing.return_value = True
         self.interaction.user.voice.channel = Mock(spec=discord.VoiceChannel)
-        self.voice.stop.side_effect = lambda: restart_first(None)
+        self.voice.stop.side_effect = partial(restart_first, None)
         with patch("bot.asyncio.run_coroutine_threadsafe") as schedule:
             await bot.play(self.interaction, "second")
             schedule.assert_not_called()
@@ -103,7 +108,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.resolve.side_effect = ["first-stream", "fresh-stream"]
         await bot.play(self.interaction, "track")
         restart = self.voice.play.call_args.kwargs["after"]
-        self.voice.play.side_effect = lambda *args, **kwargs: replayed.set()
+        self.voice.play.side_effect = partial(signal_replay, replayed)
         await asyncio.to_thread(restart, None)
         await asyncio.wait_for(replayed.wait(), timeout=3)
         self.resolve.assert_called_with("track")
@@ -115,6 +120,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             restart(error)
         refresh, _ = schedule.call_args.args
         await refresh
+
+    async def stop_during_delay(self, delay):
+        await bot.stop(self.interaction)
+
+    async def replace_during_delay(self, delay):
+        await bot.play(self.interaction, "new")
 
     async def test_loop_recovers_after_refresh_errors(self):
         await bot.play(self.interaction, "track")
@@ -144,10 +155,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await bot.play(self.interaction, "track")
         self.resolve.side_effect = DownloadError("temporary")
 
-        async def stop_during_delay(delay):
-            await bot.stop(self.interaction)
-
-        with patch("bot.asyncio.sleep", side_effect=stop_during_delay):
+        with patch("bot.asyncio.sleep", side_effect=self.stop_during_delay):
             await self.finish_track()
         self.assertEqual(self.resolve.call_count, 2)
         self.voice.play.assert_called_once()
@@ -157,10 +165,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await bot.play(self.interaction, "old")
         self.resolve.side_effect = [DownloadError("temporary"), "new-stream"]
 
-        async def replace_during_delay(delay):
-            await bot.play(self.interaction, "new")
-
-        with patch("bot.asyncio.sleep", side_effect=replace_during_delay):
+        with patch("bot.asyncio.sleep", side_effect=self.replace_during_delay):
             await self.finish_track()
         self.assertEqual(self.resolve.call_args_list, [call("old"), call("old"), call("new")])
         self.assertEqual(self.voice.play.call_count, 2)
@@ -211,10 +216,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_during_initial_retry_prevents_now_playing(self):
         self.resolve.side_effect = DownloadError("temporary")
 
-        async def stop_during_delay(delay):
-            await bot.stop(self.interaction)
-
-        with patch("bot.asyncio.sleep", side_effect=stop_during_delay), self.assertLogs("bot", "WARNING"):
+        with patch("bot.asyncio.sleep", side_effect=self.stop_during_delay), self.assertLogs("bot", "WARNING"):
             await bot.play(self.interaction, "track")
         self.resolve.assert_called_once_with("track")
         self.voice.play.assert_not_called()
@@ -231,7 +233,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_disconnects_and_prevents_restart(self):
         await bot.play(self.interaction, "track")
         restart = self.voice.play.call_args.kwargs["after"]
-        self.voice.stop.side_effect = lambda: restart(None)
+        self.voice.stop.side_effect = partial(restart, None)
         with patch("bot.asyncio.run_coroutine_threadsafe") as schedule:
             await bot.stop(self.interaction)
             schedule.assert_not_called()
