@@ -31,3 +31,13 @@ A minimal Discord bot that loops the audio of a single YouTube link. Intended to
 ```sh
 ./run.sh
 ```
+
+## Test
+
+With FFmpeg on your PATH, run the suite from the project root using the locked dependencies:
+
+```sh
+uv run --locked python -m unittest discover -v
+```
+
+If you already installed the dependencies in the project's virtual environment, run `.venv/bin/python -m unittest discover -v`.

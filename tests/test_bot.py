@@ -1,0 +1,135 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, Mock, create_autospec, patch
+
+import discord
+from yt_dlp.utils import DownloadError
+
+import bot
+
+
+class StreamResolutionTests(unittest.TestCase):
+    @patch("bot.yt_dlp.YoutubeDL")
+    def test_resolves_stream_without_downloading(self, youtube_dl):
+        extractor = youtube_dl.return_value.__enter__.return_value
+        extractor.extract_info.return_value = {"url": "media-url"}
+        self.assertEqual(bot.get_stream_url("track"), "media-url")
+        extractor.extract_info.assert_called_once_with("track", download=False)
+
+    @patch("bot.yt_dlp.YoutubeDL")
+    def test_missing_stream_raises_download_error(self, youtube_dl):
+        extractor = youtube_dl.return_value.__enter__.return_value
+        for info in (None, {}, {"url": None}):
+            with self.subTest(info=info):
+                extractor.extract_info.return_value = info
+                with self.assertRaises(DownloadError):
+                    bot.get_stream_url("track")
+
+
+class CommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = bot.MusicBot(123)
+        self.guild = discord.Object(123)
+
+        self.voice = Mock(spec=discord.VoiceClient)
+        self.voice.is_connected.return_value = True
+        self.voice.is_playing.return_value = False
+        self.channel = Mock(spec=discord.VoiceChannel)
+        self.channel.connect.return_value = self.voice
+        self.voice.channel = self.channel
+        self.interaction = create_autospec(discord.Interaction, instance=True)
+        self.interaction.user = Mock(spec=discord.Member)
+        self.interaction.user.voice.channel = self.channel
+        self.interaction.guild.voice_client = self.voice
+        self.interaction.response = Mock(spec=discord.InteractionResponse)
+        self.interaction.followup = Mock(spec=discord.Webhook)
+
+        self.resolve = self.enter_patch("bot.get_stream_url", return_value="stream")
+        self.audio = self.enter_patch("bot.discord.FFmpegPCMAudio")
+
+    def enter_patch(self, target, **kwargs):
+        patcher = patch(target, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    async def test_syncs_commands_to_configured_guild(self):
+        for name, handler in (("play", bot.play), ("stop", bot.stop)):
+            command = self.client.tree.get_command(name, guild=self.guild)
+            if not isinstance(command, discord.app_commands.Command):
+                self.fail(f"/{name} must be registered as a slash command")
+            self.assertIs(command.callback, handler)
+        self.assertEqual(self.client.tree.get_commands(), [])
+        with patch.object(self.client.tree, "sync", new_callable=AsyncMock) as sync:
+            await self.client.setup_hook()
+            sync.assert_awaited_once_with(guild=self.guild)
+
+    async def test_play_requires_voice_channel(self):
+        self.interaction.user.voice = None
+        await bot.play(self.interaction, "track")
+        self.interaction.response.send_message.assert_awaited_once_with(
+            "You need to be in a voice channel to use /play.",
+            ephemeral=True,
+        )
+        self.resolve.assert_not_called()
+
+    async def test_play_joins_channel_and_starts_audio(self):
+        self.interaction.guild.voice_client = None
+        await bot.play(self.interaction, "track")
+        self.interaction.response.defer.assert_awaited_once()
+        self.channel.connect.assert_awaited_once()
+        self.resolve.assert_called_once_with("track")
+        self.assertEqual(self.audio.call_args.args, ("stream",))
+        self.assertIs(self.voice.play.call_args.args[0], self.audio.return_value)
+        self.interaction.followup.send.assert_awaited_once_with("Now playing: track")
+
+    async def test_new_play_moves_and_replaces_current_track(self):
+        await bot.play(self.interaction, "first")
+        restart_first = self.voice.play.call_args.kwargs["after"]
+        self.voice.is_playing.return_value = True
+        self.interaction.user.voice.channel = Mock(spec=discord.VoiceChannel)
+        self.voice.stop.side_effect = lambda: restart_first(None)
+        with patch("bot.asyncio.run_coroutine_threadsafe") as schedule:
+            await bot.play(self.interaction, "second")
+            schedule.assert_not_called()
+        self.voice.move_to.assert_awaited_once_with(self.interaction.user.voice.channel)
+        self.voice.stop.assert_called_once()
+        self.resolve.assert_called_with("second")
+        self.assertEqual(self.voice.play.call_count, 2)
+
+    async def test_loop_refreshes_the_stream_after_playback(self):
+        replayed = asyncio.Event()
+        self.resolve.side_effect = ["first-stream", "fresh-stream"]
+        await bot.play(self.interaction, "track")
+        restart = self.voice.play.call_args.kwargs["after"]
+        self.voice.play.side_effect = lambda *args, **kwargs: replayed.set()
+        await asyncio.to_thread(restart, None)
+        await asyncio.wait_for(replayed.wait(), timeout=3)
+        self.resolve.assert_called_with("track")
+        self.assertEqual(self.audio.call_args.args, ("fresh-stream",))
+
+    async def test_invalid_link_reports_failure(self):
+        self.resolve.side_effect = DownloadError("unavailable")
+        await bot.play(self.interaction, "track")
+        self.voice.play.assert_not_called()
+        self.interaction.followup.send.assert_awaited_once_with(
+            "Couldn't play that link. Make sure it's a valid YouTube URL.",
+        )
+
+    async def test_stop_disconnects_and_prevents_restart(self):
+        await bot.play(self.interaction, "track")
+        restart = self.voice.play.call_args.kwargs["after"]
+        self.voice.stop.side_effect = lambda: restart(None)
+        with patch("bot.asyncio.run_coroutine_threadsafe") as schedule:
+            await bot.stop(self.interaction)
+            schedule.assert_not_called()
+        self.voice.stop.assert_called_once()
+        self.voice.disconnect.assert_awaited_once()
+        self.interaction.response.send_message.assert_awaited_once_with("Bye!")
+
+    async def test_stop_when_idle(self):
+        self.interaction.guild.voice_client = None
+        await bot.stop(self.interaction)
+        self.interaction.response.send_message.assert_awaited_once_with(
+            "Nothing is playing.",
+            ephemeral=True,
+        )
