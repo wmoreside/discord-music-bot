@@ -32,7 +32,9 @@ class AudioTests(unittest.TestCase):
                     asyncio.run(bot.play_looped(voice, url, bot.session))
                     source = voice.play.call_args.args[0]
                     try:
+                        self.assertFalse(source.produced_audio)
                         frame = source.read()
+                        self.assertTrue(source.produced_audio)
                     finally:
                         source.cleanup()
                 finally:

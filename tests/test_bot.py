@@ -19,7 +19,7 @@ class StreamResolutionTests(unittest.TestCase):
     @patch("bot.yt_dlp.YoutubeDL")
     def test_missing_stream_raises_download_error(self, youtube_dl):
         extractor = youtube_dl.return_value.__enter__.return_value
-        for info in (None, {}, {"url": None}):
+        for info in (None, [], {}, {"url": None}, {"url": "  "}):
             with self.subTest(info=info):
                 extractor.extract_info.return_value = info
                 with self.assertRaises(DownloadError):
@@ -46,7 +46,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.interaction.followup = Mock(spec=discord.Webhook)
 
         self.resolve = self.enter_patch("bot.get_stream_url", return_value="stream")
-        self.audio = self.enter_patch("bot.discord.FFmpegPCMAudio")
+        self.audio = self.enter_patch("bot.StreamAudio")
+        self.audio.return_value.produced_audio = True
 
     def enter_patch(self, target, **kwargs):
         patcher = patch(target, **kwargs)
@@ -108,10 +109,10 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.resolve.assert_called_with("track")
         self.assertEqual(self.audio.call_args.args, ("fresh-stream",))
 
-    async def finish_track(self):
+    async def finish_track(self, error=None):
         restart = self.voice.play.call_args.kwargs["after"]
         with patch("bot.asyncio.run_coroutine_threadsafe") as schedule:
-            restart(None)
+            restart(error)
         refresh, _ = schedule.call_args.args
         await refresh
 
@@ -166,14 +167,66 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.audio.call_args.args, ("new-stream",))
         self.interaction.channel.send.assert_not_awaited()
 
-    async def test_invalid_link_reports_failure(self):
-        self.resolve.side_effect = DownloadError("unavailable")
+    async def test_initial_lookup_recovers_from_unexpected_extractor_error(self):
+        self.resolve.side_effect = [KeyError("formats"), "fresh-stream"]
+        with patch("bot.asyncio.sleep") as sleep, self.assertLogs("bot", "WARNING"):
+            await bot.play(self.interaction, "track")
+        sleep.assert_awaited_once_with(2)
+        self.assertEqual(self.audio.call_args.args, ("fresh-stream",))
+        self.interaction.followup.send.assert_awaited_once_with("Now playing: track")
+
+    async def test_exhausted_initial_lookup_reports_failure(self):
+        self.resolve.side_effect = DownloadError("internal details")
+        with patch("bot.asyncio.sleep") as sleep, self.assertLogs("bot", "WARNING"):
+            await bot.play(self.interaction, "track")
+        self.assertEqual(sleep.await_args_list, [call(2), call(5), call(10)])
+        self.assertEqual(self.resolve.call_count, 4)
+        self.voice.play.assert_not_called()
+        self.interaction.followup.send.assert_awaited_once()
+        message = self.interaction.followup.send.await_args.args[0]
+        self.assertIn("use /play again later", message)
+        self.assertNotIn("internal details", message)
+
+    async def test_lookup_and_playback_failures_share_retry_budget(self):
+        self.resolve.side_effect = [DownloadError("temporary"), "stream", "stream", "stream"]
+        with patch("bot.asyncio.sleep") as sleep, self.assertLogs("bot", "WARNING"):
+            await bot.play(self.interaction, "track")
+            await self.finish_track(RuntimeError("HTTP 403"))
+            self.audio.return_value.produced_audio = False
+            await self.finish_track()
+            await self.finish_track()
+        self.assertEqual(sleep.await_args_list, [call(2), call(5), call(10)])
+        self.assertEqual(self.resolve.call_count, 4)
+        self.interaction.channel.send.assert_awaited_once()
+
+    async def test_clean_completion_resets_retry_budget(self):
         await bot.play(self.interaction, "track")
+        with patch("bot.asyncio.sleep") as sleep, self.assertLogs("bot", "WARNING"):
+            await self.finish_track(RuntimeError("stream failed"))
+            await self.finish_track()
+            await self.finish_track(RuntimeError("stream failed"))
+        self.assertEqual(sleep.await_args_list, [call(2), call(2)])
+        self.interaction.channel.send.assert_not_awaited()
+
+    async def test_stop_during_initial_retry_prevents_now_playing(self):
+        self.resolve.side_effect = DownloadError("temporary")
+
+        async def stop_during_delay(delay):
+            await bot.stop(self.interaction)
+
+        with patch("bot.asyncio.sleep", side_effect=stop_during_delay), self.assertLogs("bot", "WARNING"):
+            await bot.play(self.interaction, "track")
         self.resolve.assert_called_once_with("track")
         self.voice.play.assert_not_called()
-        self.interaction.followup.send.assert_awaited_once_with(
-            "Couldn't play that link. Make sure it's a valid YouTube URL.",
-        )
+        self.interaction.followup.send.assert_awaited_once_with("Playback request canceled.")
+
+    async def test_voice_start_failure_cleans_up_source(self):
+        self.voice.play.side_effect = discord.ClientException("couldn't start")
+        with self.assertLogs("bot", "ERROR"):
+            await bot.play(self.interaction, "track")
+        self.audio.return_value.cleanup.assert_called_once()
+        self.interaction.followup.send.assert_awaited_once()
+        self.assertIn("audio player", self.interaction.followup.send.await_args.args[0])
 
     async def test_stop_disconnects_and_prevents_restart(self):
         await bot.play(self.interaction, "track")
