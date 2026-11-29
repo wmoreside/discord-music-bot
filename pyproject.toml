@@ -5,6 +5,8 @@ description = "A minimal Discord bot that loops the audio of a single YouTube li
 requires-python = ">=3.10"
 dependencies = [
     "discord-py[voice]>=2.7.1",
+    # discord.py 2.7.1 needs the 0.1.x DAVE key transition API (Rapptz/discord.py#10548).
+    "davey>=0.1.7,<0.2",
     "python-dotenv>=1.2.2",
     "yt-dlp>=2026.7.4",
 ]
