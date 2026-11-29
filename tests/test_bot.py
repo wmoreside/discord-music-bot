@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, Mock, create_autospec, patch
+from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 import discord
 from yt_dlp.utils import DownloadError
@@ -41,6 +41,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.interaction.user = Mock(spec=discord.Member)
         self.interaction.user.voice.channel = self.channel
         self.interaction.guild.voice_client = self.voice
+        self.interaction.channel = Mock(spec=discord.TextChannel)
         self.interaction.response = Mock(spec=discord.InteractionResponse)
         self.interaction.followup = Mock(spec=discord.Webhook)
 
@@ -107,9 +108,68 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.resolve.assert_called_with("track")
         self.assertEqual(self.audio.call_args.args, ("fresh-stream",))
 
+    async def finish_track(self):
+        restart = self.voice.play.call_args.kwargs["after"]
+        with patch("bot.asyncio.run_coroutine_threadsafe") as schedule:
+            restart(None)
+        refresh, _ = schedule.call_args.args
+        await refresh
+
+    async def test_loop_recovers_after_refresh_errors(self):
+        await bot.play(self.interaction, "track")
+        self.resolve.side_effect = [
+            DownloadError("temporary"), DownloadError("temporary"), "fresh-stream",
+        ]
+        with patch("bot.asyncio.sleep") as sleep:
+            await self.finish_track()
+        self.assertEqual(sleep.await_args_list, [call(2), call(5)])
+        self.assertEqual(self.voice.play.call_count, 2)
+        self.assertEqual(self.audio.call_args.args, ("fresh-stream",))
+        self.interaction.channel.send.assert_not_awaited()
+
+    async def test_loop_reports_exhausted_retries_to_original_channel(self):
+        await bot.play(self.interaction, "track")
+        self.resolve.side_effect = DownloadError("unavailable")
+        with patch("bot.asyncio.sleep") as sleep, self.assertLogs("bot", "WARNING"):
+            await self.finish_track()
+        self.assertEqual(sleep.await_args_list, [call(2), call(5), call(10)])
+        self.assertEqual(self.resolve.call_count, 5)  # Initial play plus four refreshes.
+        self.voice.play.assert_called_once()
+        self.interaction.channel.send.assert_awaited_once()
+        self.assertIn("Playback stopped", self.interaction.channel.send.await_args.args[0])
+        self.interaction.followup.send.assert_awaited_once()  # Initial /play reply only.
+
+    async def test_stop_during_backoff_abandons_refresh(self):
+        await bot.play(self.interaction, "track")
+        self.resolve.side_effect = DownloadError("temporary")
+
+        async def stop_during_delay(delay):
+            await bot.stop(self.interaction)
+
+        with patch("bot.asyncio.sleep", side_effect=stop_during_delay):
+            await self.finish_track()
+        self.assertEqual(self.resolve.call_count, 2)
+        self.voice.play.assert_called_once()
+        self.interaction.channel.send.assert_not_awaited()
+
+    async def test_replacement_during_backoff_abandons_old_track(self):
+        await bot.play(self.interaction, "old")
+        self.resolve.side_effect = [DownloadError("temporary"), "new-stream"]
+
+        async def replace_during_delay(delay):
+            await bot.play(self.interaction, "new")
+
+        with patch("bot.asyncio.sleep", side_effect=replace_during_delay):
+            await self.finish_track()
+        self.assertEqual(self.resolve.call_args_list, [call("old"), call("old"), call("new")])
+        self.assertEqual(self.voice.play.call_count, 2)
+        self.assertEqual(self.audio.call_args.args, ("new-stream",))
+        self.interaction.channel.send.assert_not_awaited()
+
     async def test_invalid_link_reports_failure(self):
         self.resolve.side_effect = DownloadError("unavailable")
         await bot.play(self.interaction, "track")
+        self.resolve.assert_called_once_with("track")
         self.voice.play.assert_not_called()
         self.interaction.followup.send.assert_awaited_once_with(
             "Couldn't play that link. Make sure it's a valid YouTube URL.",

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 
 import discord
@@ -9,6 +10,8 @@ from yt_dlp.utils import DownloadError
 
 FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTIONS = "-vn"
+REFRESH_RETRY_DELAYS = (2, 5, 10)
+logger = logging.getLogger(__name__)
 
 YTDL_OPTIONS = {
     "format": "bestaudio/best",
@@ -52,11 +55,19 @@ def get_stream_url(url: str) -> str:
     return stream_url
 
 
-async def play_looped(voice: discord.VoiceClient, url: str, my_session: int):
+async def play_looped(
+    voice: discord.VoiceClient,
+    url: str,
+    my_session: int,
+    text_channel: discord.abc.Messageable | None = None,
+):
+    def active():
+        return my_session == session and voice.is_connected()
+
     # Stream URLs expire after a while, so re-resolve on every loop iteration.
     stream_url = await asyncio.to_thread(get_stream_url, url)
 
-    if my_session != session or not voice.is_connected():
+    if not active():
         return
 
     source = discord.FFmpegPCMAudio(
@@ -67,12 +78,31 @@ async def play_looped(voice: discord.VoiceClient, url: str, my_session: int):
 
     loop = asyncio.get_running_loop()
 
+    async def refresh():
+        for delay in (0, *REFRESH_RETRY_DELAYS):
+            if delay:
+                await asyncio.sleep(delay)
+            if not active():
+                return
+            try:
+                await play_looped(voice, url, my_session, text_channel)
+                return
+            except DownloadError:
+                if not active():
+                    return
+
+        logger.warning("Playback stopped after repeated stream lookup failures")
+        if text_channel is not None:
+            try:
+                await text_channel.send(
+                    "Failed to refresh the audio stream after several attempts. Use /play to try again.",
+                )
+            except discord.HTTPException:
+                logger.exception("Could not send the playback failure message")
+
     def restart(_):
-        if my_session == session and voice.is_connected():
-            asyncio.run_coroutine_threadsafe(
-                play_looped(voice, url, my_session),
-                loop,
-            )
+        if active():
+            asyncio.run_coroutine_threadsafe(refresh(), loop)
 
     voice.play(source, after=restart)
 
@@ -112,7 +142,13 @@ async def play(interaction: discord.Interaction, url: str):
         voice.stop()
 
     try:
-        await play_looped(voice, url, session)
+        text_channel = interaction.channel
+        await play_looped(
+            voice,
+            url,
+            session,
+            text_channel if isinstance(text_channel, discord.abc.Messageable) else None,
+        )
     except DownloadError:
         await interaction.followup.send(
             "Couldn't play that link. Make sure it's a valid YouTube URL.",
